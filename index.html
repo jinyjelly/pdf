@@ -75,9 +75,10 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
   <label class="file"><input type="file" accept="application/pdf" id="compFile">📂 PDF 파일 선택</label>
   <div class="info" id="compName"></div>
   <div class="row"><label>목표 용량</label><input type="number" id="compTarget" value="5" min="0.1" step="0.5"> MB 이하</div>
-  <div class="row">
-    <label><input type="radio" name="cm" value="strong" checked> 강하게 줄이기 <span class="info">(쪽을 이미지로 바꿔요. 글자 선택·검색은 안 돼요)</span></label>
-    <label><input type="radio" name="cm" value="light"> 글자 유지 <span class="info">(조금만 줄어들어요)</span></label>
+  <div class="row" style="flex-direction:column;align-items:stretch">
+    <label><input type="radio" name="cm" value="img" checked> <b>화질 유지 줄이기</b> <span class="info">(스캔 문서 추천 · 사진 크기는 그대로 두고 압축만 살짝 올려요)</span></label>
+    <label><input type="radio" name="cm" value="strong"> <b>많이 줄이기</b> <span class="info">(쪽을 통째로 이미지로 바꿔요 · 화질이 낮아지고 글자 선택 불가)</span></label>
+    <label><input type="radio" name="cm" value="light"> <b>정리만 하기</b> <span class="info">(화질 그대로 · 거의 안 줄어들어요)</span></label>
   </div>
   <button class="go" id="compGo" disabled>용량 줄이기</button>
   <div class="bar" id="compBar"><i></i></div>
@@ -160,6 +161,7 @@ document.addEventListener('click',e=>{if(e.target.classList&&e.target.classList.
 function errOut(id,err){
   document.querySelectorAll('.cancel').forEach(c=>c.textContent='✕ 취소');
   if(err.message==='CANCEL')showRes(id,'취소했어요. 원본 파일은 그대로예요.',true);
+  else if(err.message==='NOIMG')showRes(id,'이 PDF에는 줄일 수 있는 스캔 사진(JPEG)이 없어요. "많이 줄이기"를 써 보세요.',true);
   else showRes(id,'처리 중 오류: '+err.message,true);
 }
 function showRes(id,html,err){const r=$(id);r.className='res show'+(err?' err':'');r.innerHTML=html}
@@ -228,6 +230,32 @@ async function buildPdf(parts){
   }
   return out.save();
 }
+
+const {PDFName,PDFRawStream,PDFArray}=PDFLib;
+function imgObjs(doc){
+  const out=[],DCT=PDFName.of('DCTDecode');
+  for(const [ref,obj] of doc.context.enumerateIndirectObjects()){
+    if(!(obj instanceof PDFRawStream))continue;
+    const d=obj.dict;
+    if(d.get(PDFName.of('Subtype'))!==PDFName.of('Image'))continue;
+    const f=d.get(PDFName.of('Filter'));
+    const dct=f===DCT||(f instanceof PDFArray&&f.size()===1&&f.get(0)===DCT);
+    if(!dct||d.get(PDFName.of('ImageMask'))||d.get(PDFName.of('SMask'))||d.get(PDFName.of('Mask')))continue;
+    out.push({ref,obj});
+  }
+  return out;
+}
+async function reenc(bytes,scale,q){
+  const blob0=new Blob([bytes],{type:'image/jpeg'});
+  let bmp;try{bmp=await createImageBitmap(blob0,{imageOrientation:'none'})}catch(e){bmp=await createImageBitmap(blob0)}
+  const w=Math.max(1,Math.round(bmp.width*scale)),h=Math.max(1,Math.round(bmp.height*scale));
+  const c=document.createElement('canvas');c.width=w;c.height=h;
+  const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);
+  ctx.imageSmoothingQuality='high';ctx.drawImage(bmp,0,0,w,h);bmp.close&&bmp.close();
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',q));
+  c.width=c.height=0;
+  return {bytes:new Uint8Array(await blob.arrayBuffer()),w,h};
+}
 $('compGo').onclick=async()=>{
   cancelled=false;const btn=$('compGo');btn.disabled=true;
   const target=Math.max(0.05,parseFloat($('compTarget').value)||5)*1048576;
@@ -244,6 +272,44 @@ $('compGo').onclick=async()=>{
       d.setTitle('');d.setAuthor('');d.setSubject('');d.setKeywords([]);d.setProducer('');d.setCreator('');
       best=await d.save({useObjectStreams:true});
       note='글자를 그대로 둔 방식이라 이미지가 큰 파일은 많이 줄지 않을 수 있어요. 더 줄이려면 "강하게 줄이기"를 써 보세요.';
+    }else if(mode==='img'){
+      const doc0=await loadLib(comp.buf);
+      const imgs=imgObjs(doc0);
+      if(!imgs.length)throw new Error('NOIMG');
+      const imgOrig=imgs.map(o=>o.obj.contents.length);
+      const sumImg=imgOrig.reduce((a,b)=>a+b,0);
+      const presets=[[1,.92],[1,.88],[1,.84],[1,.8],[1,.76],[1,.72],[1,.68],[1,.64],[1,.6],[.85,.65],[.85,.55],[.7,.55],[.7,.45]];
+      const M=imgs.length;
+      const sample=M<=4?[...Array(M).keys()]:[...new Set([0,Math.round(M/3),Math.round(2*M/3),M-1])];
+      const cache={};
+      const getPart=async(k,j)=>{chk();cache[k]=cache[k]||{};
+        if(!cache[k][j])cache[k][j]=await reenc(imgs[j].obj.contents,presets[k][0],presets[k][1]);return cache[k][j]};
+      let step=0;
+      const estimate=async k=>{
+        let ns=0,os=0;
+        for(const j of sample){ns+=(await getPart(k,j)).bytes.length;os+=imgOrig[j]}
+        prog('compBar',Math.min(.3,(++step)*.06));
+        return comp.file.size-sumImg+ns/os*sumImg+3000;
+      };
+      $('compName').textContent='알맞은 압축 정도 찾는 중…';
+      let lo=0,hi=presets.length-1,k=presets.length-1;
+      while(lo<=hi){const mid=(lo+hi)>>1;if(await estimate(mid)<=target){k=mid;hi=mid-1}else lo=mid+1}
+      for(;;){
+        $('compName').textContent='변환 중… ('+(k+1)+'/'+presets.length+'단계)';
+        const doc=await loadLib(comp.buf);const list=imgObjs(doc);
+        for(let j=0;j<M;j++){
+          const part=await getPart(k,j);
+          if(part.bytes.length<imgOrig[j]){
+            const d=doc.context.obj({Type:'XObject',Subtype:'Image',Width:part.w,Height:part.h,ColorSpace:'DeviceRGB',BitsPerComponent:8,Filter:'DCTDecode',Length:part.bytes.length});
+            doc.context.assign(list[j].ref,PDFRawStream.of(d,part.bytes));
+          }
+          prog('compBar',.3+.7*(j+1)/M);
+        }
+        best=await doc.save({useObjectStreams:true});
+        if(best.length<=target||k===presets.length-1)break;
+        delete cache[k];k++;
+      }
+      note='스캔 사진의 크기는 그대로 두고 압축만 조금 올렸어요. 글자 위치와 쪽 구성은 그대로예요.';
     }else{
       const presets=[[3,.9],[2.6,.85],[2.3,.8],[2,.75],[1.8,.7],[1.6,.65],[1.4,.6],[1.2,.55],[1,.5],[.85,.45],[.7,.4]];
       const src=await openJs(comp.buf),N=src.numPages;

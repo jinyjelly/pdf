@@ -257,6 +257,7 @@ async function reenc(bytes,scale,q){
   return {bytes:new Uint8Array(await blob.arrayBuffer()),w,h};
 }
 
+const NATIVE_PRESETS=[[1,.9],[1,.85],[1,.8],[1,.75],[1,.7],[1,.65],[1,.6],[.85,.6],[.85,.5],[.7,.5]];
 async function nativeScale(p){
   try{
     const ops=await p.getOperatorList(),O=pdfjsLib.OPS;let w=0;
@@ -315,8 +316,10 @@ $('compGo').onclick=async()=>{
     }else if(mode==='img'){
       const doc0=await loadLib(comp.buf);
       const imgs=imgObjs(doc0);
+      let usedFallback=false;
       if(!imgs.length){
-        best=await rasterSearch([[1,.9],[1,.85],[1,.8],[1,.75],[1,.7],[1,.65],[1,.6],[.85,.6],[.85,.5],[.7,.5]],s=>(async p=>s*await nativeScale(p)),target);
+        usedFallback=true;
+        best=await rasterSearch(NATIVE_PRESETS,s=>(async p=>s*await nativeScale(p)),target);
         note='이 PDF의 스캔 이미지는 특수 형식이라, 쪽을 원래 스캔 해상도로 다시 저장하는 방식으로 줄였어요. (해상도는 유지)';
       }else{
       const imgOrig=imgs.map(o=>o.obj.contents.length);
@@ -354,6 +357,12 @@ $('compGo').onclick=async()=>{
       }
       note='스캔 사진의 크기는 그대로 두고 압축만 조금 올렸어요. 글자 위치와 쪽 구성은 그대로예요.';
       }
+      if(!usedFallback&&best.length>target){
+        $('compName').textContent='다른 방식으로 한 번 더 시도 중…';
+        prog('compBar',0);
+        const alt=await rasterSearch(NATIVE_PRESETS,s=>(async p=>s*await nativeScale(p)),target);
+        if(alt.length<best.length){best=alt;note='사진만 줄여서는 목표에 못 미쳐서, 쪽을 원래 스캔 해상도로 다시 저장하는 방식으로 줄였어요. (해상도는 유지)'}
+      }
     }else{
       best=await rasterSearch([[3,.9],[2.6,.85],[2.3,.8],[2,.75],[1.8,.7],[1.6,.65],[1.4,.6],[1.2,.55],[1,.5],[.85,.45],[.7,.4]],s=>s,target);
       note='쪽이 이미지로 바뀌어 글자 선택·검색은 안 돼요. 학습지·인쇄용으로는 문제없어요.';
@@ -362,7 +371,7 @@ $('compGo').onclick=async()=>{
     const ok=best.length<=target;
     const orig=comp.file.size;
     if(best.length>=orig){
-      showRes('compRes','이미 충분히 작은 파일이라 더 줄어들지 않았어요. ('+fmt(orig)+')',true);
+      showRes('compRes','이 방식으로는 더 줄이지 못했어요. (파일 '+fmt(orig)+') 다른 방식을 선택해 보세요.',true);
     }else{
       mkDownload('compRes',(ok?'✅ ':'⚠️ 목표(')+(ok?'':fmt(target)+')까지는 못 줄였어요. ')+
         '<b>'+fmt(orig)+' → '+fmt(best.length)+'</b> ('+Math.round((1-best.length/orig)*100)+'% 감소)<br><span class="info">'+note+'</span>',

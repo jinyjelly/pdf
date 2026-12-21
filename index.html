@@ -58,7 +58,7 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
 <body>
 <header>
   <h1>📄 PDF 도구함</h1>
-  <p>파일은 서버로 올라가지 않고 이 기기 안에서만 처리돼요.</p>
+  <p><b>버전 6</b> · 파일은 서버로 올라가지 않고 이 기기 안에서만 처리돼요.</p>
 </header>
 <nav id="tabs">
   <button data-t="comp" class="on">용량 줄이기</button>
@@ -74,9 +74,9 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
   <p class="desc">목표 용량 이하가 될 때까지 화질을 단계별로 낮춰 가며 시도해요.</p>
   <label class="file"><input type="file" accept="application/pdf" id="compFile">📂 PDF 파일 선택</label>
   <div class="info" id="compName"></div>
-  <div class="row"><label>목표 용량</label><input type="number" id="compTarget" value="5" min="0.1" step="0.5"> MB 이하</div>
+  <div class="row"><label>목표 용량</label><input type="number" id="compTarget" value="4.7" min="0.1" step="0.1"> MB 이하</div>
   <div class="row" style="flex-direction:column;align-items:stretch">
-    <label><input type="radio" name="cm" value="img" checked> <b>화질 유지 줄이기</b> <span class="info">(스캔 문서 추천 · 사진 크기는 그대로 두고 압축만 살짝 올려요)</span></label>
+    <label><input type="radio" name="cm" value="img" checked> <b>화질 유지 줄이기</b> <span class="info">(스캔 문서 추천 · 큰 쪽만 골라 살짝 줄이고 나머지는 원본 그대로)</span></label>
     <label><input type="radio" name="cm" value="strong"> <b>많이 줄이기</b> <span class="info">(쪽을 통째로 이미지로 바꿔요 · 화질이 낮아지고 글자 선택 불가)</span></label>
     <label><input type="radio" name="cm" value="light"> <b>정리만 하기</b> <span class="info">(화질 그대로 · 거의 안 줄어들어요)</span></label>
   </div>
@@ -257,17 +257,15 @@ async function reenc(bytes,scale,q){
   return {bytes:new Uint8Array(await blob.arrayBuffer()),w,h};
 }
 
-const NATIVE_PRESETS=[[1,.9],[1,.85],[1,.8],[1,.75],[1,.7],[1,.65],[1,.6],[.85,.6],[.85,.5],[.7,.5]];
 async function nativeScale(p){
   try{
-    const ops=await p.getOperatorList(),O=pdfjsLib.OPS;let w=0;
+    const V=p.getViewport({scale:1,rotation:0});const ops=await p.getOperatorList(),O=pdfjsLib.OPS;let w=0;
     ops.fnArray.forEach((fn,i)=>{
       const a=ops.argsArray[i];
-      if(fn===O.paintImageXObject||fn===O.paintJpegXObject)w=Math.max(w,a[1]||0,a[2]||0);
-      else if(fn===O.paintInlineImageXObject&&a[0])w=Math.max(w,a[0].width||0,a[0].height||0);
+      if(fn===O.paintImageXObject||fn===O.paintJpegXObject)w=Math.max(w,(a[1]||0)/V.width,(a[2]||0)/V.height);
+      else if(fn===O.paintInlineImageXObject&&a[0])w=Math.max(w,(a[0].width||0)/V.width,(a[0].height||0)/V.height);
     });
-    const v=p.getViewport({scale:1}),side=Math.max(v.width,v.height);
-    if(w>0)return Math.min(4.2,Math.max(1,w/side));
+    if(w>0)return Math.min(4.2,Math.max(1,w));
   }catch(e){}
   return 2;
 }
@@ -297,6 +295,109 @@ async function rasterSearch(presets,mkScale,target){
   }
   return best;
 }
+/* 화질 유지: 1) JPEG 사진만 살짝 압축 2) 안 되면 용량이 큰 쪽만 골라 다시 저장, 나머지 쪽은 원본 그대로 */
+async function gentleJpeg(target){
+  const imgs=imgObjs(await loadLib(comp.buf));
+  if(!imgs.length)return null;
+  const sum=imgs.reduce((t,o)=>t+o.obj.contents.length,0);
+  if(comp.file.size-sum*.85>target)return null;
+  for(const q of [.92,.86,.8,.74,.68,.62]){
+    const doc=await loadLib(comp.buf),list=imgObjs(doc);
+    for(let j=0;j<list.length;j++){
+      chk();
+      const {ref,obj}=list[j];
+      let part;try{part=await reenc(obj.contents,1,q)}catch(e){continue}
+      if(part.bytes.length<obj.contents.length){
+        const d=doc.context.obj({Type:'XObject',Subtype:'Image',Width:part.w,Height:part.h,ColorSpace:'DeviceRGB',BitsPerComponent:8,Filter:'DCTDecode',Length:part.bytes.length});
+        doc.context.assign(ref,PDFRawStream.of(d,part.bytes));
+      }
+      prog('compBar',.4*(j+1)/list.length);
+    }
+    const out=await doc.save({useObjectStreams:true});
+    if(out.length<=target)return out;
+  }
+  return null;
+}
+/* 흑백 스캔: 해상도 그대로 흑백(1비트)으로, 또는 150dpi 4단계 회색으로 무손실 저장 */
+async function encGray(src,i,scale,bits){
+  if(typeof CompressionStream==='undefined')return null;
+  const p=await src.getPage(i),v1=p.getViewport({scale:1}),v=p.getViewport({scale});
+  const c=document.createElement('canvas');c.width=Math.max(1,Math.round(v.width));c.height=Math.max(1,Math.round(v.height));
+  const ctx=c.getContext('2d',{willReadFrequently:true});ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
+  await p.render({canvasContext:ctx,viewport:v}).promise;
+  const w=c.width,h=c.height,px=ctx.getImageData(0,0,w,h).data;
+  c.width=c.height=0;p.cleanup();
+  const row=Math.ceil(w*bits/8),raw=new Uint8Array(row*h),m=(1<<bits)-1;let mid=0,col=0;
+  for(let y=0,k=0;y<h;y++)for(let x=0;x<w;x++,k+=4){
+    const r=px[k],g=px[k+1],b=px[k+2],l=(r*77+g*151+b*28)>>8;
+    if(l>12&&l<243)mid++;
+    if(Math.max(r,g,b)-Math.min(r,g,b)>40)col++;
+    raw[y*row+((x*bits)>>3)]|=((l*m+127)/255|0)<<(8-bits-((x*bits)&7));
+  }
+  if(col>w*h*.0003)return null;
+  if(mid>w*h*(bits===1?.004:.12))return null;
+  const z=new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate')));
+  return {bytes:new Uint8Array(await z.arrayBuffer()),w:v1.width,h:v1.height,gray:bits,iw:w,ih:h};
+}
+async function gentle(target){
+  $('compName').textContent='사진 압축 시도 중…';prog('compBar',0);
+  const j=await gentleJpeg(target);
+  if(j)return {bytes:j,note:'스캔 사진의 크기(해상도)는 그대로 두고 압축만 조금 올렸어요.',diag:''};
+  const lib=await loadLib(comp.buf),src=await openJs(comp.buf),N=src.numPages;
+  const size=[];
+  for(let i=0;i<N;i++){chk();$('compName').textContent='쪽별 용량 확인 중… '+(i+1)+'/'+N;size.push((await subDoc(lib,[i])).length);prog('compBar',.4*(i+1)/N)}
+  const order=[...size.keys()].sort((x,y)=>size[y]-size[x]);
+  const MIN=150/72,base={};
+  const levels=[[1,0,1],[1,.85],[1,.72],[.85,.75],[.75,.7],[0,0,2],[.65,.65],[.5,.6]];
+  const build=async map=>{
+    const out=await PDFDocument.create();
+    const keep=[...Array(N).keys()].filter(i=>!map.has(i));
+    const cp=await out.copyPages(lib,keep);let c=0;
+    for(let i=0;i<N;i++){
+      if(!map.has(i)){out.addPage(cp[c++]);continue}
+      const pt=map.get(i),pg=out.addPage([pt.w,pt.h]);
+      if(pt.gray){
+        const d=out.context.obj({Type:'XObject',Subtype:'Image',Width:pt.iw,Height:pt.ih,ColorSpace:'DeviceGray',BitsPerComponent:pt.gray,Filter:'FlateDecode',Length:pt.bytes.length});
+        const nm=pg.node.newXObject('Im',out.context.register(PDFRawStream.of(d,pt.bytes)));
+        pg.pushOperators(PDFLib.pushGraphicsState(),PDFLib.concatTransformationMatrix(pt.w,0,0,pt.h,0,0),PDFLib.drawObject(nm),PDFLib.popGraphicsState());
+        continue;
+      }
+      const im=await out.embedJpg(pt.bytes);
+      pg.drawImage(im,{x:0,y:0,width:pt.w,height:pt.h});
+    }
+    return out.save({useObjectStreams:true});
+  };
+  let best=await build(new Map()),bestMap=new Map();
+  const zero=best.length;
+  const all=new Map();
+  for(let L=0;L<levels.length&&best.length>target;L++){
+    const [f,q,bits]=levels[L],map=new Map();let saved=0,need=zero-target;
+    for(let n=0;n<N;n++){
+      chk();const i=order[n];
+      $('compName').textContent='큰 쪽부터 줄이는 중… ('+(L+1)+'/'+levels.length+'단계)';
+      if(base[i]==null)base[i]=await nativeScale(await src.getPage(i+1));
+      const sc=Math.max(MIN,base[i]*f),pt=bits?await encGray(src,i+1,bits===1?base[i]:sc,bits):await encPage(src,i+1,sc,q);
+      prog('compBar',.4+.6*(L+(n+1)/N)/levels.length);
+      const old=all.get(i);if(pt&&(!old||pt.bytes.length<old.bytes.length))all.set(i,pt);
+      const use=all.get(i);if(!use)continue;const g=size[i]-use.bytes.length-1500;
+      if(g<=0)continue;
+      map.set(i,use);saved+=g;
+      if(saved>=need){
+        const out=await build(map);
+        if(out.length<best.length){best=out;bestMap=map}
+        if(out.length<=target)break;
+        need=saved+(out.length-target);
+      }
+    }
+    if(best.length>target&&map.size){const out=await build(map);if(out.length<best.length){best=out;bestMap=map}}
+  }
+  const kinds={};
+  for(const [,o] of lib.context.enumerateIndirectObjects())if(o instanceof PDFRawStream&&o.dict.get(PDFName.of('Subtype'))===PDFName.of('Image')){
+    const k=String(o.dict.get(PDFName.of('Filter'))||'없음');kinds[k]=(kinds[k]||0)+1}
+  const diag='진단: '+N+'쪽 · 가장 큰 쪽 '+order.slice(0,3).map(i=>(i+1)+'쪽 '+fmt(size[i])).join(', ')+' · 이미지 '+(Object.entries(kinds).map(([k,v])=>k+' '+v+'개').join(', ')||'없음');
+  const c=[...bestMap.keys()].sort((x,y)=>x-y).map(i=>i+1);
+  return {bytes:best,diag,note:c.length?'전체 '+N+'쪽 중 '+c.length+'쪽만 다시 저장했고('+(c.length>12?c.slice(0,12).join(', ')+' …':c.join(', '))+'쪽), 나머지는 원본 그대로예요.':'불필요한 정보만 정리했고 화질은 원본 그대로예요.'};
+}
 $('compGo').onclick=async()=>{
   cancelled=false;const btn=$('compGo');btn.disabled=true;
   const target=Math.max(0.05,parseFloat($('compTarget').value)||5)*1048576;
@@ -307,62 +408,15 @@ $('compGo').onclick=async()=>{
     btn.disabled=false;return;
   }
   try{
-    let best=null,note='';
+    let best=null,note='',diag='';
     if(mode==='light'){
       const d=await loadLib(comp.buf);
       d.setTitle('');d.setAuthor('');d.setSubject('');d.setKeywords([]);d.setProducer('');d.setCreator('');
       best=await d.save({useObjectStreams:true});
       note='글자를 그대로 둔 방식이라 이미지가 큰 파일은 많이 줄지 않을 수 있어요. 더 줄이려면 "강하게 줄이기"를 써 보세요.';
     }else if(mode==='img'){
-      const doc0=await loadLib(comp.buf);
-      const imgs=imgObjs(doc0);
-      let usedFallback=false;
-      if(!imgs.length){
-        usedFallback=true;
-        best=await rasterSearch(NATIVE_PRESETS,s=>(async p=>s*await nativeScale(p)),target);
-        note='이 PDF의 스캔 이미지는 특수 형식이라, 쪽을 원래 스캔 해상도로 다시 저장하는 방식으로 줄였어요. (해상도는 유지)';
-      }else{
-      const imgOrig=imgs.map(o=>o.obj.contents.length);
-      const sumImg=imgOrig.reduce((a,b)=>a+b,0);
-      const presets=[[1,.92],[1,.88],[1,.84],[1,.8],[1,.76],[1,.72],[1,.68],[1,.64],[1,.6],[.85,.65],[.85,.55],[.7,.55],[.7,.45]];
-      const M=imgs.length;
-      const sample=M<=4?[...Array(M).keys()]:[...new Set([0,Math.round(M/3),Math.round(2*M/3),M-1])];
-      const cache={};
-      const getPart=async(k,j)=>{chk();cache[k]=cache[k]||{};
-        if(!cache[k][j])cache[k][j]=await reenc(imgs[j].obj.contents,presets[k][0],presets[k][1]);return cache[k][j]};
-      let step=0;
-      const estimate=async k=>{
-        let ns=0,os=0;
-        for(const j of sample){ns+=(await getPart(k,j)).bytes.length;os+=imgOrig[j]}
-        prog('compBar',Math.min(.3,(++step)*.06));
-        return comp.file.size-sumImg+ns/os*sumImg+3000;
-      };
-      $('compName').textContent='알맞은 압축 정도 찾는 중…';
-      let lo=0,hi=presets.length-1,k=presets.length-1;
-      while(lo<=hi){const mid=(lo+hi)>>1;if(await estimate(mid)<=target){k=mid;hi=mid-1}else lo=mid+1}
-      for(;;){
-        $('compName').textContent='변환 중… ('+(k+1)+'/'+presets.length+'단계)';
-        const doc=await loadLib(comp.buf);const list=imgObjs(doc);
-        for(let j=0;j<M;j++){
-          const part=await getPart(k,j);
-          if(part.bytes.length<imgOrig[j]){
-            const d=doc.context.obj({Type:'XObject',Subtype:'Image',Width:part.w,Height:part.h,ColorSpace:'DeviceRGB',BitsPerComponent:8,Filter:'DCTDecode',Length:part.bytes.length});
-            doc.context.assign(list[j].ref,PDFRawStream.of(d,part.bytes));
-          }
-          prog('compBar',.3+.7*(j+1)/M);
-        }
-        best=await doc.save({useObjectStreams:true});
-        if(best.length<=target||k===presets.length-1)break;
-        delete cache[k];k++;
-      }
-      note='스캔 사진의 크기는 그대로 두고 압축만 조금 올렸어요. 글자 위치와 쪽 구성은 그대로예요.';
-      }
-      if(!usedFallback&&best.length>target){
-        $('compName').textContent='다른 방식으로 한 번 더 시도 중…';
-        prog('compBar',0);
-        const alt=await rasterSearch(NATIVE_PRESETS,s=>(async p=>s*await nativeScale(p)),target);
-        if(alt.length<best.length){best=alt;note='사진만 줄여서는 목표에 못 미쳐서, 쪽을 원래 스캔 해상도로 다시 저장하는 방식으로 줄였어요. (해상도는 유지)'}
-      }
+      const r=await gentle(target);
+      best=r.bytes;note=r.note;diag=r.diag;
     }else{
       best=await rasterSearch([[3,.9],[2.6,.85],[2.3,.8],[2,.75],[1.8,.7],[1.6,.65],[1.4,.6],[1.2,.55],[1,.5],[.85,.45],[.7,.4]],s=>s,target);
       note='쪽이 이미지로 바뀌어 글자 선택·검색은 안 돼요. 학습지·인쇄용으로는 문제없어요.';
@@ -371,10 +425,10 @@ $('compGo').onclick=async()=>{
     const ok=best.length<=target;
     const orig=comp.file.size;
     if(best.length>=orig){
-      showRes('compRes','이 방식으로는 더 줄이지 못했어요. (파일 '+fmt(orig)+') 다른 방식을 선택해 보세요.',true);
+      showRes('compRes','이 방식으로는 더 줄이지 못했어요. (파일 '+fmt(orig)+') '+(diag?'<br><b>아래 진단 내용을 캡처해서 알려 주세요.</b><br>'+diag:'다른 방식을 선택해 보세요.'),true);
     }else{
       mkDownload('compRes',(ok?'✅ ':'⚠️ 목표(')+(ok?'':fmt(target)+')까지는 못 줄였어요. ')+
-        '<b>'+fmt(orig)+' → '+fmt(best.length)+'</b> ('+Math.round((1-best.length/orig)*100)+'% 감소)<br><span class="info">'+note+'</span>',
+        '<b>'+fmt(orig)+' → '+fmt(best.length)+'</b> ('+Math.round((1-best.length/orig)*100)+'% 감소)<br><span class="info">'+note+(ok||!diag?'':'<br>'+diag)+'</span>',
         pdfBlob(best),baseName(comp.file)+'_압축.pdf');
     }
     $('compName').textContent=comp.file.name+' · 현재 '+fmt(comp.file.size);

@@ -35,6 +35,7 @@ button.sm.red{background:#fee2e2;color:var(--bad)}
 .res.show{display:block}
 .res.err{background:#fef2f2;border-color:#fecaca;color:var(--bad)}
 .res a.dl,.res button.dl{display:inline-block;margin-top:8px;background:var(--ok);color:#fff;border:0;border-radius:8px;padding:10px 16px;font-size:15px;font-weight:600;cursor:pointer}
+.cancel{width:100%;margin-top:8px;padding:10px;font-size:14px}
 .bar{height:8px;background:var(--line);border-radius:5px;overflow:hidden;margin-top:8px;display:none}
 .bar i{display:block;height:100%;width:0;background:var(--pri);transition:width .15s}
 ul.files{list-style:none;padding:0;margin:10px 0}
@@ -80,6 +81,7 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
   </div>
   <button class="go" id="compGo" disabled>용량 줄이기</button>
   <div class="bar" id="compBar"><i></i></div>
+  <button class="sm red cancel" data-b="compBar" style="display:none">✕ 취소</button>
   <div class="res" id="compRes"></div>
 </section>
 
@@ -91,6 +93,7 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
   <ul class="files" id="mergeList"></ul>
   <button class="go" id="mergeGo" disabled>하나로 합치기</button>
   <div class="bar" id="mergeBar"><i></i></div>
+  <button class="sm red cancel" data-b="mergeBar" style="display:none">✕ 취소</button>
   <div class="res" id="mergeRes"></div>
 </section>
 
@@ -108,6 +111,7 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
   <input type="text" id="splitRange" placeholder="쪽 범위 입력 (예: 1-3, 5, 8-10)">
   <button class="go" id="splitGo" disabled>실행</button>
   <div class="bar" id="splitBar"><i></i></div>
+  <button class="sm red cancel" data-b="splitBar" style="display:none">✕ 취소</button>
   <div class="res" id="splitRes"></div>
 </section>
 
@@ -127,6 +131,7 @@ footer{max-width:760px;margin:0 auto;padding:6px 12px 30px;text-align:center}
   <div class="grid" id="editGrid"></div>
   <button class="go" id="editGo" disabled>이 상태로 저장</button>
   <div class="bar" id="editBar"><i></i></div>
+  <button class="sm red cancel" data-b="editBar" style="display:none">✕ 취소</button>
   <div class="res" id="editRes"></div>
 </section>
 
@@ -147,7 +152,16 @@ const baseName=f=>f.name.replace(/\.pdf$/i,'');
 const readBuf=f=>f.arrayBuffer();
 const openJs=buf=>pdfjsLib.getDocument({data:new Uint8Array(buf.slice(0))}).promise;
 const loadLib=buf=>PDFDocument.load(buf,{ignoreEncryption:true});
-function prog(id,v){const b=$(id);b.style.display=v==null?'none':'block';if(v!=null)b.firstElementChild.style.width=(v*100)+'%'}
+let cancelled=false;
+const chk=()=>{if(cancelled)throw new Error('CANCEL')};
+function prog(id,v){const b=$(id);b.style.display=v==null?'none':'block';if(v!=null)b.firstElementChild.style.width=(v*100)+'%';
+  const c=document.querySelector('.cancel[data-b="'+id+'"]');if(c){c.style.display=v==null?'none':'block';if(v==null)c.textContent='✕ 취소'}}
+document.addEventListener('click',e=>{if(e.target.classList&&e.target.classList.contains('cancel')){cancelled=true;e.target.textContent='취소하는 중…'}});
+function errOut(id,err){
+  document.querySelectorAll('.cancel').forEach(c=>c.textContent='✕ 취소');
+  if(err.message==='CANCEL')showRes(id,'취소했어요. 원본 파일은 그대로예요.',true);
+  else showRes(id,'처리 중 오류: '+err.message,true);
+}
 function showRes(id,html,err){const r=$(id);r.className='res show'+(err?' err':'');r.innerHTML=html}
 function mkDownload(id,msg,blob,name){
   showRes(id,msg+'<br><button class="dl">⬇ 다운로드 ('+name+')</button>');
@@ -193,27 +207,29 @@ $('compFile').onchange=async e=>{
   $('compName').textContent=f.name+' · 현재 '+fmt(f.size);
   $('compGo').disabled=false;$('compRes').className='res';
 };
-async function rasterize(buf,scale,q,onP){
-  const src=await openJs(buf);
+async function encPage(src,i,scale,q){
+  const p=await src.getPage(i);
+  const v1=p.getViewport({scale:1}),v=p.getViewport({scale});
+  const c=document.createElement('canvas');
+  c.width=Math.max(1,Math.floor(v.width));c.height=Math.max(1,Math.floor(v.height));
+  const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
+  await p.render({canvasContext:ctx,viewport:v}).promise;
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',q));
+  const bytes=new Uint8Array(await blob.arrayBuffer());
+  c.width=c.height=0;p.cleanup();
+  return {bytes,w:v1.width,h:v1.height};
+}
+async function buildPdf(parts){
   const out=await PDFDocument.create();
-  for(let i=1;i<=src.numPages;i++){
-    const p=await src.getPage(i);
-    const v1=p.getViewport({scale:1}),v=p.getViewport({scale});
-    const c=document.createElement('canvas');
-    c.width=Math.max(1,Math.floor(v.width));c.height=Math.max(1,Math.floor(v.height));
-    const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
-    await p.render({canvasContext:ctx,viewport:v}).promise;
-    const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',q));
-    const img=await out.embedJpg(new Uint8Array(await blob.arrayBuffer()));
-    const pg=out.addPage([v1.width,v1.height]);
-    pg.drawImage(img,{x:0,y:0,width:v1.width,height:v1.height});
-    c.width=c.height=0;p.cleanup();
-    onP(i/src.numPages);
+  for(const pt of parts){
+    const img=await out.embedJpg(pt.bytes);
+    const pg=out.addPage([pt.w,pt.h]);
+    pg.drawImage(img,{x:0,y:0,width:pt.w,height:pt.h});
   }
   return out.save();
 }
 $('compGo').onclick=async()=>{
-  const btn=$('compGo');btn.disabled=true;
+  cancelled=false;const btn=$('compGo');btn.disabled=true;
   const target=Math.max(0.05,parseFloat($('compTarget').value)||5)*1048576;
   const mode=document.querySelector('input[name=cm]:checked').value;
   $('compRes').className='res';
@@ -230,12 +246,28 @@ $('compGo').onclick=async()=>{
       note='글자를 그대로 둔 방식이라 이미지가 큰 파일은 많이 줄지 않을 수 있어요. 더 줄이려면 "강하게 줄이기"를 써 보세요.';
     }else{
       const presets=[[3,.9],[2.6,.85],[2.3,.8],[2,.75],[1.8,.7],[1.6,.65],[1.4,.6],[1.2,.55],[1,.5],[.85,.45],[.7,.4]];
-      for(let k=0;k<presets.length;k++){
-        const [s,q]=presets[k];
-        $('compName').textContent='시도 '+(k+1)+'/'+presets.length+' · 화질 단계 조정 중…';
-        const out=await rasterize(comp.buf,s,q,r=>prog('compBar',(k+r)/presets.length));
-        if(!best||out.length<best.length)best=out;
-        if(out.length<=target){best=out;break;}
+      const src=await openJs(comp.buf),N=src.numPages;
+      const sample=N<=4?[...Array(N).keys()].map(x=>x+1):[...new Set([1,Math.round(N/3),Math.round(2*N/3),N])];
+      const cache={};
+      const getPart=async(k,i)=>{chk();cache[k]=cache[k]||{};
+        if(!cache[k][i])cache[k][i]=await encPage(src,i,presets[k][0],presets[k][1]);return cache[k][i]};
+      let step=0;
+      const estimate=async k=>{
+        let sum=0;
+        for(const i of sample)sum+=(await getPart(k,i)).bytes.length;
+        prog('compBar',Math.min(.3,(++step)*.06));
+        return sum/sample.length*N*1.02+3000;
+      };
+      $('compName').textContent='알맞은 화질 찾는 중…';
+      let lo=0,hi=presets.length-1,k=presets.length-1;
+      while(lo<=hi){const mid=(lo+hi)>>1;if(await estimate(mid)<=target){k=mid;hi=mid-1}else lo=mid+1}
+      for(;;){
+        $('compName').textContent='변환 중… (화질 '+(k+1)+'/'+presets.length+'단계)';
+        const parts=[];
+        for(let i=1;i<=N;i++){parts.push(await getPart(k,i));prog('compBar',.3+.7*i/N)}
+        best=await buildPdf(parts);
+        if(best.length<=target||k===presets.length-1)break;
+        delete cache[k];k++;
       }
       note='쪽이 이미지로 바뀌어 글자 선택·검색은 안 돼요. 학습지·인쇄용으로는 문제없어요.';
     }
@@ -250,7 +282,7 @@ $('compGo').onclick=async()=>{
         pdfBlob(best),baseName(comp.file)+'_압축.pdf');
     }
     $('compName').textContent=comp.file.name+' · 현재 '+fmt(comp.file.size);
-  }catch(err){prog('compBar');showRes('compRes','처리 중 오류: '+err.message,true)}
+  }catch(err){prog('compBar');errOut('compRes',err);$('compName').textContent=comp.file.name+' · 현재 '+fmt(comp.file.size)}
   btn.disabled=false;
 };
 
@@ -275,18 +307,18 @@ $('mergeList').onclick=e=>{
   drawMerge();
 };
 $('mergeGo').onclick=async()=>{
-  $('mergeGo').disabled=true;$('mergeRes').className='res';
+  cancelled=false;$('mergeGo').disabled=true;$('mergeRes').className='res';
   try{
     const out=await PDFDocument.create();
     for(let k=0;k<mlist.length;k++){
-      const d=await loadLib(mlist[k].buf);
+      chk();const d=await loadLib(mlist[k].buf);
       const ps=await out.copyPages(d,d.getPageIndices());
       ps.forEach(p=>out.addPage(p));
       prog('mergeBar',(k+1)/mlist.length);
     }
     const bytes=await out.save();prog('mergeBar');
     mkDownload('mergeRes','✅ '+mlist.length+'개 파일을 합쳤어요 · '+out.getPageCount()+'쪽 · '+fmt(bytes.length),pdfBlob(bytes),'합친파일.pdf');
-  }catch(err){prog('mergeBar');showRes('mergeRes','처리 중 오류: '+err.message,true)}
+  }catch(err){prog('mergeBar');errOut('mergeRes',err)}
   $('mergeGo').disabled=mlist.length<2;
 };
 
@@ -301,19 +333,19 @@ $('splitFile').onchange=async e=>{
   }catch(err){showRes('splitRes','PDF를 읽을 수 없어요: '+err.message,true)}
 };
 $('splitGo').onclick=async()=>{
-  $('splitGo').disabled=true;$('splitRes').className='res';
+  cancelled=false;$('splitGo').disabled=true;$('splitRes').className='res';
   try{
     const mode=document.querySelector('input[name=sm]:checked').value;
     const b=baseName(sp.file);
     let files=[];
     if(mode==='each'){
-      for(let i=0;i<sp.n;i++){files.push({name:b+'_'+(i+1)+'쪽.pdf',bytes:await subDoc(sp.lib,[i])});prog('splitBar',(i+1)/sp.n)}
+      for(let i=0;i<sp.n;i++){chk();files.push({name:b+'_'+(i+1)+'쪽.pdf',bytes:await subDoc(sp.lib,[i])});prog('splitBar',(i+1)/sp.n)}
     }else{
       const gs=parseRanges($('splitRange').value,sp.n);
       if(mode==='extract'){
         files.push({name:b+'_추출.pdf',bytes:await subDoc(sp.lib,gs.flatMap(g=>g.pages))});
       }else{
-        for(let i=0;i<gs.length;i++){files.push({name:b+'_'+gs[i].label+'쪽.pdf',bytes:await subDoc(sp.lib,gs[i].pages)});prog('splitBar',(i+1)/gs.length)}
+        for(let i=0;i<gs.length;i++){chk();files.push({name:b+'_'+gs[i].label+'쪽.pdf',bytes:await subDoc(sp.lib,gs[i].pages)});prog('splitBar',(i+1)/gs.length)}
       }
     }
     prog('splitBar');
@@ -324,7 +356,7 @@ $('splitGo').onclick=async()=>{
       const blob=await z.generateAsync({type:'blob'});
       mkDownload('splitRes','✅ '+files.length+'개 파일로 나눴어요 (ZIP으로 묶음) · '+fmt(blob.size),blob,b+'_나눔.zip');
     }
-  }catch(err){prog('splitBar');showRes('splitRes',err.message,true)}
+  }catch(err){prog('splitBar');errOut('splitRes',err)}
   $('splitGo').disabled=false;
 };
 
@@ -375,18 +407,18 @@ $('editTools').onclick=e=>{
   $('editRes').className='res';drawEd();
 };
 $('editGo').onclick=async()=>{
-  $('editGo').disabled=true;$('editRes').className='res';
+  cancelled=false;$('editGo').disabled=true;$('editRes').className='res';
   try{
     const src=await loadLib(ed.buf);const out=await PDFDocument.create();
     for(let k=0;k<ed.pages.length;k++){
-      const p=ed.pages[k];
+      chk();const p=ed.pages[k];
       const [pg]=await out.copyPages(src,[p.i]);
       if(p.rot)pg.setRotation(degrees((pg.getRotation().angle+p.rot)%360));
       out.addPage(pg);prog('editBar',(k+1)/ed.pages.length);
     }
     const bytes=await out.save();prog('editBar');
     mkDownload('editRes','✅ 저장 준비 완료 · '+out.getPageCount()+'쪽 · '+fmt(bytes.length),pdfBlob(bytes),baseName(ed.file)+'_편집.pdf');
-  }catch(err){prog('editBar');showRes('editRes','처리 중 오류: '+err.message,true)}
+  }catch(err){prog('editBar');errOut('editRes',err)}
   $('editGo').disabled=false;
 };
 

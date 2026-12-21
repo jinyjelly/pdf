@@ -211,7 +211,7 @@ $('compFile').onchange=async e=>{
 };
 async function encPage(src,i,scale,q){
   const p=await src.getPage(i);
-  const v1=p.getViewport({scale:1}),v=p.getViewport({scale});
+  const v1=p.getViewport({scale:1}),v=p.getViewport({scale:typeof scale==='function'?await scale(p):scale});
   const c=document.createElement('canvas');
   c.width=Math.max(1,Math.floor(v.width));c.height=Math.max(1,Math.floor(v.height));
   const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
@@ -256,6 +256,46 @@ async function reenc(bytes,scale,q){
   c.width=c.height=0;
   return {bytes:new Uint8Array(await blob.arrayBuffer()),w,h};
 }
+
+async function nativeScale(p){
+  try{
+    const ops=await p.getOperatorList(),O=pdfjsLib.OPS;let w=0;
+    ops.fnArray.forEach((fn,i)=>{
+      const a=ops.argsArray[i];
+      if(fn===O.paintImageXObject||fn===O.paintJpegXObject)w=Math.max(w,a[1]||0,a[2]||0);
+      else if(fn===O.paintInlineImageXObject&&a[0])w=Math.max(w,a[0].width||0,a[0].height||0);
+    });
+    const v=p.getViewport({scale:1}),side=Math.max(v.width,v.height);
+    if(w>0)return Math.min(4.2,Math.max(1,w/side));
+  }catch(e){}
+  return 2;
+}
+async function rasterSearch(presets,mkScale,target){
+  const src=await openJs(comp.buf),N=src.numPages;
+  const sample=N<=4?[...Array(N).keys()].map(x=>x+1):[...new Set([1,Math.round(N/3),Math.round(2*N/3),N])];
+  const cache={};
+  const getPart=async(k,i)=>{chk();cache[k]=cache[k]||{};
+    if(!cache[k][i])cache[k][i]=await encPage(src,i,mkScale(presets[k][0]),presets[k][1]);return cache[k][i]};
+  let step=0;
+  const estimate=async k=>{
+    let sum=0;
+    for(const i of sample)sum+=(await getPart(k,i)).bytes.length;
+    prog('compBar',Math.min(.3,(++step)*.06));
+    return sum/sample.length*N*1.02+3000;
+  };
+  $('compName').textContent='알맞은 화질 찾는 중…';
+  let lo=0,hi=presets.length-1,k=presets.length-1,best;
+  while(lo<=hi){const mid=(lo+hi)>>1;if(await estimate(mid)<=target){k=mid;hi=mid-1}else lo=mid+1}
+  for(;;){
+    $('compName').textContent='변환 중… ('+(k+1)+'/'+presets.length+'단계)';
+    const parts=[];
+    for(let i=1;i<=N;i++){parts.push(await getPart(k,i));prog('compBar',.3+.7*i/N)}
+    best=await buildPdf(parts);
+    if(best.length<=target||k===presets.length-1)break;
+    delete cache[k];k++;
+  }
+  return best;
+}
 $('compGo').onclick=async()=>{
   cancelled=false;const btn=$('compGo');btn.disabled=true;
   const target=Math.max(0.05,parseFloat($('compTarget').value)||5)*1048576;
@@ -275,7 +315,10 @@ $('compGo').onclick=async()=>{
     }else if(mode==='img'){
       const doc0=await loadLib(comp.buf);
       const imgs=imgObjs(doc0);
-      if(!imgs.length)throw new Error('NOIMG');
+      if(!imgs.length){
+        best=await rasterSearch([[1,.9],[1,.85],[1,.8],[1,.75],[1,.7],[1,.65],[1,.6],[.85,.6],[.85,.5],[.7,.5]],s=>(async p=>s*await nativeScale(p)),target);
+        note='이 PDF의 스캔 이미지는 특수 형식이라, 쪽을 원래 스캔 해상도로 다시 저장하는 방식으로 줄였어요. (해상도는 유지)';
+      }else{
       const imgOrig=imgs.map(o=>o.obj.contents.length);
       const sumImg=imgOrig.reduce((a,b)=>a+b,0);
       const presets=[[1,.92],[1,.88],[1,.84],[1,.8],[1,.76],[1,.72],[1,.68],[1,.64],[1,.6],[.85,.65],[.85,.55],[.7,.55],[.7,.45]];
@@ -310,31 +353,9 @@ $('compGo').onclick=async()=>{
         delete cache[k];k++;
       }
       note='스캔 사진의 크기는 그대로 두고 압축만 조금 올렸어요. 글자 위치와 쪽 구성은 그대로예요.';
-    }else{
-      const presets=[[3,.9],[2.6,.85],[2.3,.8],[2,.75],[1.8,.7],[1.6,.65],[1.4,.6],[1.2,.55],[1,.5],[.85,.45],[.7,.4]];
-      const src=await openJs(comp.buf),N=src.numPages;
-      const sample=N<=4?[...Array(N).keys()].map(x=>x+1):[...new Set([1,Math.round(N/3),Math.round(2*N/3),N])];
-      const cache={};
-      const getPart=async(k,i)=>{chk();cache[k]=cache[k]||{};
-        if(!cache[k][i])cache[k][i]=await encPage(src,i,presets[k][0],presets[k][1]);return cache[k][i]};
-      let step=0;
-      const estimate=async k=>{
-        let sum=0;
-        for(const i of sample)sum+=(await getPart(k,i)).bytes.length;
-        prog('compBar',Math.min(.3,(++step)*.06));
-        return sum/sample.length*N*1.02+3000;
-      };
-      $('compName').textContent='알맞은 화질 찾는 중…';
-      let lo=0,hi=presets.length-1,k=presets.length-1;
-      while(lo<=hi){const mid=(lo+hi)>>1;if(await estimate(mid)<=target){k=mid;hi=mid-1}else lo=mid+1}
-      for(;;){
-        $('compName').textContent='변환 중… (화질 '+(k+1)+'/'+presets.length+'단계)';
-        const parts=[];
-        for(let i=1;i<=N;i++){parts.push(await getPart(k,i));prog('compBar',.3+.7*i/N)}
-        best=await buildPdf(parts);
-        if(best.length<=target||k===presets.length-1)break;
-        delete cache[k];k++;
       }
+    }else{
+      best=await rasterSearch([[3,.9],[2.6,.85],[2.3,.8],[2,.75],[1.8,.7],[1.6,.65],[1.4,.6],[1.2,.55],[1,.5],[.85,.45],[.7,.4]],s=>s,target);
       note='쪽이 이미지로 바뀌어 글자 선택·검색은 안 돼요. 학습지·인쇄용으로는 문제없어요.';
     }
     prog('compBar');
